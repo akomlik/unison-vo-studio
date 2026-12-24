@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unison-vo-studio"
+version = "1.0.0"
+description = "Universal folder-centric Unison Diction & Voice-Over Karaoke Booth for macOS (AirPods guide + 48kHz USB mic capture, per-cue slicing, and AGVS narration_scripts.json support)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+    {name = "Alexander Komlik", email = "akomlik@gmail.com"}
+]
+dependencies = [
+    "google-genai>=1.0.0",
+]
+
+[project.scripts]
+unison-vo = "unison_vo_studio.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
