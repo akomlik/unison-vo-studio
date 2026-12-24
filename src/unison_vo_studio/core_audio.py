@@ -206,10 +206,12 @@ class MacCoreAudioBridge:
                     new_in = non_bt["id"]
         if new_out or new_in:
             snap = self.set_routing(input_id=new_in, output_id=new_out)
-        # If DJI USB receiver gain is pegged at >= 0.98 (100% max clips close speech!), tame to 0.72 default headroom
+        # Calibrated MacBook Air + DJI Mic Mini USB-C RX recipe (STUDIO_EVOLUTION_ROADMAP.md):
+        # RX physical gain dial = +6, macOS Input Volume = 100% (1.00) -> -22.7 LUFS / -1.7 dBFS raw peak (zero clipping;
+        # macOS does not apply iOS's +6 dB auto-boost). Auto-lock DJI USB input gain to 1.00!
         active_dji = next((i for i in snap["inputs"] if i["is_dji"]), None)
-        if active_dji and active_dji.get("gain_settable") and (active_dji.get("gain") or 0.0) >= 0.98:
-            self.set_input_gain(active_dji["id"], 0.72)
+        if active_dji and active_dji.get("gain_settable") and (active_dji.get("gain") or 0.0) < 0.99:
+            self.set_input_gain(active_dji["id"], 1.0)
             snap = self.snapshot()
         return snap
 

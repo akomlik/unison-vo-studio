@@ -277,8 +277,8 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
             <span id="liveVuText" class="font-mono text-[11px] font-semibold text-slate-400 w-14 text-right">-inf dB</span>
             <span class="text-slate-600">|</span>
             <span class="text-[10px] text-slate-400 whitespace-nowrap">Gain</span>
-            <input id="hwMicGainSlider" type="range" min="0.15" max="1.0" step="0.02" value="0.72" class="w-16 sm:w-20 accent-rose-400" title="macOS Hardware Microphone Input Volume (65–75% recommended to prevent ADC clipping!)" />
-            <span id="hwMicGainLabel" class="font-mono text-[11px] font-bold text-rose-300 w-9 text-right">72%</span>
+            <input id="hwMicGainSlider" type="range" min="0.15" max="1.0" step="0.02" value="1.00" class="w-16 sm:w-20 accent-rose-400" title="macOS Hardware Microphone Input Volume (Calibrated MacBook Air + DJI Mic Mini recipe: 100% here + physical RX dial at +6!)" />
+            <span id="hwMicGainLabel" class="font-mono text-[11px] font-bold text-rose-300 w-9 text-right">100%</span>
           </div>
 
           <button id="stickyRecordBtn" class="px-3 py-1 rounded-lg text-[11px] font-bold bg-rose-500 text-white hover:bg-rose-400 whitespace-nowrap">
@@ -298,7 +298,7 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
         <span id="trackTitleLine" class="truncate font-medium text-slate-300"></span>
-        <span class="hidden sm:inline text-slate-400 whitespace-nowrap">💡 AirPods Pro: use <strong>Transparency Mode</strong> for 0ms natural voice + Studio guide</span>
+        <span class="hidden sm:inline text-slate-400 whitespace-nowrap">🎯 Mac DJI Recipe: <strong>RX Dial +6</strong> · <strong>Gain 100%</strong> · AirPods <strong>Transparency</strong></span>
       </div>
     </div>
 
