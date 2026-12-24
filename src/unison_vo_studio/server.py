@@ -357,8 +357,52 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
     let monAnalyser = null;
     let monVuTimer = null;
 
-    // Lossless 48 kHz CoreAudio HAL PCM Recorder (captures directly from WebAudio monoSum — zero avfoundation USB buffer crackle!)
+    // Real-Time AudioWorklet 48 kHz CoreAudio HAL PCM Recorder
+    // Runs on Chrome's dedicated real-time C++ audio thread (100% isolated from main-thread UI scrolling — zero dropped frames!)
+    const PCM_WORKLET_SOURCE = `
+      class PcmRecorderProcessor extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this._rec = false;
+          this._buf = new Float32Array(4800);
+          this._pos = 0;
+          this.port.onmessage = (e) => {
+            if (e.data === 'start') {
+              this._rec = true;
+              this._pos = 0;
+            } else if (e.data === 'stop') {
+              this._rec = false;
+              if (this._pos > 0) {
+                const tail = this._buf.slice(0, this._pos);
+                this.port.postMessage({ type: 'chunk', samples: tail }, [tail.buffer]);
+                this._pos = 0;
+              }
+              this.port.postMessage({ type: 'flushed' });
+            }
+          };
+        }
+        process(inputs) {
+          if (this._rec && inputs[0] && inputs[0][0]) {
+            const ch = inputs[0][0];
+            for (let i = 0; i < ch.length; i++) {
+              this._buf[this._pos++] = ch[i];
+              if (this._pos >= this._buf.length) {
+                const out = this._buf;
+                this.port.postMessage({ type: 'chunk', samples: out }, [out.buffer]);
+                this._buf = new Float32Array(4800);
+                this._pos = 0;
+              }
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor('unison-pcm-recorder', PcmRecorderProcessor);
+    `;
+
     let pcmCaptureNode = null;
+    let pcmWorkletLoadedCtx = null;
+    let pcmFlushResolver = null;
     let pcmChunks = [];
     let pcmSampleRate = 48000;
     let activeRecMeta = null;
@@ -463,12 +507,27 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
 
         if (pcmCaptureNode) {
           try { pcmCaptureNode.disconnect(); } catch (_) {}
+          pcmCaptureNode = null;
         }
-        pcmCaptureNode = monCtx.createScriptProcessor(4096, 1, 1);
-        pcmCaptureNode.onaudioprocess = (ev) => {
-          if (!isRecordingMic) return;
-          const inp = ev.inputBuffer.getChannelData(0);
-          pcmChunks.push(new Float32Array(inp));
+        if (pcmWorkletLoadedCtx !== monCtx && monCtx.audioWorklet) {
+          const blobUrl = URL.createObjectURL(new Blob([PCM_WORKLET_SOURCE], { type: 'application/javascript' }));
+          await monCtx.audioWorklet.addModule(blobUrl);
+          URL.revokeObjectURL(blobUrl);
+          pcmWorkletLoadedCtx = monCtx;
+        }
+        pcmCaptureNode = new AudioWorkletNode(monCtx, 'unison-pcm-recorder', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1
+        });
+        pcmCaptureNode.port.onmessage = (ev) => {
+          if (ev.data?.type === 'chunk') {
+            pcmChunks.push(ev.data.samples);
+          } else if (ev.data?.type === 'flushed' && pcmFlushResolver) {
+            const r = pcmFlushResolver;
+            pcmFlushResolver = null;
+            r();
+          }
         };
         monoSum.connect(pcmCaptureNode);
         pcmCaptureNode.connect(monZeroSinkNode);
@@ -1086,6 +1145,13 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
       recordingBanner.classList.remove('hidden');
       recordingBanner.textContent = '⏳ Mastering lossless 48 kHz CoreAudio PCM take (-16.0 LUFS 2-pass linear R128) & saving into folder...';
       try {
+        if (pcmCaptureNode?.port) {
+          await new Promise((resolve) => {
+            pcmFlushResolver = resolve;
+            pcmCaptureNode.port.postMessage('stop');
+            setTimeout(resolve, 250);
+          });
+        }
         const wavBlob = encodeFloat32ChunksToWavBlob(pcmChunks, pcmSampleRate);
         pcmChunks = [];
         const metaParams = new URLSearchParams({
@@ -1176,6 +1242,7 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
         }
         audio.pause();
         pcmChunks = [];
+        if (pcmCaptureNode?.port) pcmCaptureNode.port.postMessage('start');
         activeRecMeta = {
           folder: folderCtx.folder,
           script_kind: currentManifest.script_kind || 'narration_json',

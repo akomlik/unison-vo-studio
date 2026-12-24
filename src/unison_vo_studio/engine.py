@@ -955,35 +955,38 @@ def _two_pass_human_loudnorm_wav(
     t_args: Optional[list[str]] = None,
 ) -> None:
     """
-    True 2-pass linear EBU R128 mastering (`linear=true`, I=-16.0 LUFS, TP=-1.5 dBTP, LRA=11.0).
-    Avoids single-pass AGC limiter pumping/clipping and preserves natural vocal crest factor!
+    True 2-pass PURE LINEAR EBU R128 vocal mastering (target -16.5 LUFS, -1.5 dBTP ceiling).
+    Pass 1 uses `loudnorm` strictly as an R128 loudness meter; Pass 2 applies pure linear
+    `volume=<gain>dB` + transparent 5ms `alimiter` ceiling — preventing FFmpeg `loudnorm`
+    from ever silently falling back out of `linear=true` into its pumping dynamic AGC!
     """
     t_part = t_args or []
-    pass1_af = f"{pre_filter},loudnorm=I=-16.0:TP=-1.5:LRA=11.0:print_format=json"
+    pass1_af = f"{pre_filter},loudnorm=I=-16.5:TP=-1.5:LRA=12.0:print_format=json"
     p1 = subprocess.run(
         [ffmpeg_bin, "-hide_banner", *ss_args, *t_part, "-i", str(src_wav), "-af", pass1_af, "-f", "null", "-"],
         capture_output=True,
         text=True,
     )
+    gain_db = 0.0
     m = re.search(r"\{\s*\"input_i\"\s*:[\s\S]*?\}", p1.stderr or "")
-    pass2_af = f"{pre_filter},loudnorm=I=-16.0:TP=-1.5:LRA=11.0"
     if m:
         try:
             stats = json.loads(m.group(0))
             in_i = float(stats["input_i"])
+            in_tp = float(stats["input_tp"])
             if math.isfinite(in_i) and in_i > -70.0:
-                pass2_af = (
-                    f"{pre_filter},"
-                    f"loudnorm=I=-16.0:TP=-1.5:LRA=11.0:linear=true:"
-                    f"measured_I={stats['input_i']}:"
-                    f"measured_TP={stats['input_tp']}:"
-                    f"measured_LRA={stats['input_lra']}:"
-                    f"measured_thresh={stats['input_thresh']}:"
-                    f"offset={stats['target_offset']}"
-                )
+                desired_gain = -16.5 - in_i
+                # Cap linear boost so average peaks don't slam hard into the -1.5 dBTP safety limiter (max +3 dB gentle peak catch)
+                max_clean_gain = (-1.5 - in_tp) + 2.5 if math.isfinite(in_tp) else desired_gain
+                gain_db = max(-18.0, min(20.0, desired_gain, max_clean_gain))
         except Exception:
-            pass
+            gain_db = 0.0
 
+    pass2_af = (
+        f"{pre_filter},"
+        f"volume={gain_db:.2f}dB,"
+        f"alimiter=limit=0.841:attack=5:release=65:level=false"
+    )
     r2 = subprocess.run(
         [
             ffmpeg_bin,
@@ -1014,7 +1017,7 @@ def _two_pass_human_loudnorm_wav(
                 "-i",
                 str(src_wav),
                 "-af",
-                f"{pre_filter},loudnorm=I=-16.0:TP=-1.5:LRA=11.0",
+                pass2_af,
                 "-ar",
                 "48000",
                 "-ac",
@@ -1140,12 +1143,14 @@ def master_take_into_folder(
                 )
             except Exception:
                 continue
-            if cue_wav.exists() and cue_wav.stat().st_size > 2048:
+            if cue_wav.exists() and cue_wav.stat().st_size > 4096:
                 sliced_cues.append(cue_wav.name)
                 if is_agvs and sync_agvs_build:
                     scr = _sync_cue_to_agvs_build_cache(folder, lang, ck, cue_wav)
                     if scr:
                         agvs_synced.append(scr)
+            elif cue_wav.exists():
+                cue_wav.unlink(missing_ok=True)
 
     rel_sub_m4a = str(out_m4a.relative_to(folder))
     rel_sub_wav = str(out_wav.relative_to(folder))
