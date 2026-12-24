@@ -343,10 +343,17 @@ def load_script_as_deck(
         cues = data.get(lang) or {}
         phon = (data.get("tts_phonetics") or {}).get(lang) or {}
         all_cues = list(cues.keys())
+        from_cue = cue_filter[5:] if cue_filter.startswith("from:") else ""
+        started_from = not bool(from_cue)
 
         phrases: list[dict[str, Any]] = []
         for ck, ctext in cues.items():
-            if cue_filter and ck != cue_filter:
+            if from_cue:
+                if ck == from_cue:
+                    started_from = True
+                if not started_from:
+                    continue
+            elif cue_filter and ck != cue_filter:
                 continue
             clauses = split_cue_into_breathable_clauses(str(ctext))
             for idx, cl in enumerate(clauses):
@@ -358,8 +365,16 @@ def load_script_as_deck(
                         "pause_after_s": 1.85 if idx == len(clauses) - 1 else PAUSE_NORMAL_S,
                     }
                 )
-        scope_lbl = f" · {cue_filter}" if cue_filter else f" · All {len(all_cues)} Cues"
-        slug_base = re.sub(r"[^a-zA-Z0-9_\-]", "_", f"{folder.name}_{lang}{'_' + cue_filter if cue_filter else ''}")
+        if from_cue:
+            scope_lbl = f" · From {from_cue} → End"
+            slug_suffix = f"_from_{from_cue}"
+        elif cue_filter:
+            scope_lbl = f" · {cue_filter}"
+            slug_suffix = f"_{cue_filter}"
+        else:
+            scope_lbl = f" · All {len(all_cues)} Cues"
+            slug_suffix = ""
+        slug_base = re.sub(r"[^a-zA-Z0-9_\-]", "_", f"{folder.name}_{lang}{slug_suffix}")
         return (
             {
                 "id": slug_base,
@@ -1082,14 +1097,16 @@ def master_take_into_folder(
     rate = max(0.5, min(1.5, float(playback_rate or 1.0)))
     eff_trim = (trim_countdown_s / rate) if trim_countdown_s > 0 else 0.0
 
-    if cue_key:
+    is_single_cue = bool(cue_key) and not cue_key.startswith("from:")
+    if is_single_cue:
         safe_stem = f"voiceover_{lang}_{re.sub(r'[^a-zA-Z0-9_-]', '_', cue_key)}"
         out_wav = out_dir / f"{safe_stem}.wav"
         out_m4a = out_dir / f"{safe_stem}.m4a"
     else:
+        ts_tag = time.strftime("%Y%m%d_%H%M%S")
         clean_base = re.sub(r"[^a-zA-Z0-9_\-]", "_", target_stem)
-        out_wav = out_dir / f"{clean_base}_Mastered_16LUFS.wav"
-        out_m4a = out_dir / f"{clean_base}_Mastered_16LUFS.m4a"
+        out_wav = out_dir / f"{clean_base}_{ts_tag}_Mastered_16LUFS.wav"
+        out_m4a = out_dir / f"{clean_base}_{ts_tag}_Mastered_16LUFS.m4a"
 
     pre_full = (
         f"{pan_prefix}"
@@ -1109,28 +1126,39 @@ def master_take_into_folder(
     sliced_cues: list[str] = []
     agvs_synced: list[str] = []
 
-    if cue_key:
+    if is_single_cue:
         sliced_cues.append(out_wav.name)
         if is_agvs and sync_agvs_build:
             scr = _sync_cue_to_agvs_build_cache(folder, lang, cue_key, out_wav)
             if scr:
                 agvs_synced.append(scr)
     elif cue_windows:
+        # IMPORTANT: Never use positive `stop_periods=1` directly (which truncates at the first 0.14s word pause!).
+        # Use `start_periods=1` + `areverse,start_periods=1,areverse` to trim ONLY leading and trailing dead air!
         pre_cue = (
             f"{pan_prefix}"
-            f"silenceremove=start_periods=1:start_silence=0.06:start_threshold=-45dB:"
-            f"stop_periods=1:stop_silence=0.14:stop_threshold=-46dB,"
+            f"silenceremove=start_periods=1:start_silence=0.06:start_threshold=-44dB,"
+            f"areverse,"
+            f"silenceremove=start_periods=1:start_silence=0.14:start_threshold=-44dB,"
+            f"areverse,"
             f"{HUMAN_VO_CLEAN_EQ_CHAIN}"
         )
-        for cw in cue_windows:
+        for idx_cw, cw in enumerate(cue_windows):
             ck = str(cw.get("cue_key") or "").strip()
             if not ck:
                 continue
             w_start = max(0.0, audio_play_offset_s + (float(cw["start_s"]) / rate) - 0.32)
-            w_end = audio_play_offset_s + (float(cw["end_s"]) / rate) + 0.55
-            if raw_dur_s > 0 and w_start >= raw_dur_s - 0.6:
+            expected_end = audio_play_offset_s + (float(cw["end_s"]) / rate)
+            next_cw = cue_windows[idx_cw + 1] if idx_cw + 1 < len(cue_windows) else None
+            if next_cw:
+                gap_mid = 0.5 * (float(cw["end_s"]) + float(next_cw["start_s"]))
+                w_end = audio_play_offset_s + (gap_mid / rate) + 0.12
+            else:
+                w_end = expected_end + 0.65
+            # Skip cues that weren't completed before the user clicked Stop!
+            if raw_dur_s > 0 and raw_dur_s < expected_end - 0.9 and len(cue_windows) > 1:
                 continue
-            cue_dur = max(0.5, w_end - w_start)
+            cue_dur = max(0.5, min(raw_dur_s - w_start if raw_dur_s > w_start else (w_end - w_start), w_end - w_start))
             cue_wav = out_dir / f"voiceover_{lang}_{ck}.wav"
             try:
                 _two_pass_human_loudnorm_wav(
@@ -1169,31 +1197,57 @@ def master_take_into_folder(
     }
 
 
+def _probe_wav_or_m4a_duration_s(p: Path) -> Optional[float]:
+    if p.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(p), "rb") as wf:
+                return round(wf.getnframes() / float(wf.getframerate() or 48000), 1)
+        except Exception:
+            pass
+    sib_wav = p.with_suffix(".wav")
+    if sib_wav.exists():
+        try:
+            with wave.open(str(sib_wav), "rb") as wf:
+                return round(wf.getnframes() / float(wf.getframerate() or 48000), 1)
+        except Exception:
+            pass
+    return None
+
+
 def list_folder_saved_takes(folder: Path) -> list[dict[str, Any]]:
-    """Lists all recorded .m4a and per-cue .wav takes saved inside `<folder>`."""
+    """Lists all recorded full .m4a takes (pinned first) + per-cue .wav stems (ordered cue01..cueN) inside `<folder>`."""
     folder = folder.expanduser().resolve()
     takes: list[dict[str, Any]] = []
     candidate_dirs = [folder / "human_vo", folder / "recordings", folder / "my_recordings"]
-    files_found: list[Path] = []
+    full_takes: list[Path] = []
+    cue_takes: list[Path] = []
     for d in candidate_dirs:
         if d.is_dir():
-            files_found.extend(d.glob("*.m4a"))
-            # Include standalone per-cue .wav files that don't have a sibling .m4a
+            for mp in d.glob("*.m4a"):
+                if mp.name.startswith("voiceover_"):
+                    cue_takes.append(mp)
+                else:
+                    full_takes.append(mp)
             for wp in d.glob("voiceover_*.wav"):
                 if not wp.with_suffix(".m4a").exists():
-                    files_found.append(wp)
+                    cue_takes.append(wp)
 
-    files_found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    full_takes.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    cue_takes.sort(key=lambda p: p.name)
+    files_found = full_takes + cue_takes
+    q_folder = urllib.parse.quote(str(folder), safe="")
     for p in files_found:
         st = p.stat()
         rel = str(p.relative_to(folder))
         sib_wav = p.with_suffix(".wav")
         wav_rel = str(sib_wav.relative_to(folder)) if sib_wav.exists() else ""
-        q_folder = urllib.parse.quote(str(folder), safe="")
+        dur_s = _probe_wav_or_m4a_duration_s(p)
         takes.append(
             {
                 "filename": p.name,
                 "rel_path": rel,
+                "kind": "cue" if p.name.startswith("voiceover_") else "full",
+                "duration_s": dur_s,
                 "url": f"/api/file?folder={q_folder}&sub={urllib.parse.quote(rel, safe='')}&v={int(st.st_mtime)}",
                 "wav_url": f"/api/file?folder={q_folder}&sub={urllib.parse.quote(wav_rel, safe='')}&v={int(st.st_mtime)}" if wav_rel else "",
                 "size_mb": round(st.st_size / (1024 * 1024), 2),

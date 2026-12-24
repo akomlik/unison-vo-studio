@@ -686,17 +686,21 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
         return;
       }
       savedTakesDrawer.classList.remove('hidden');
-      savedTakesSummary.textContent = '🎙️ Saved Takes in This Folder (' + takes.length + ' files in ' + (folderCtx?.recordings_dir || 'folder') + ')';
+      const cueCnt = takes.filter(t => t.kind === 'cue').length;
+      const fullCnt = takes.length - cueCnt;
+      savedTakesSummary.textContent = '🎙️ Saved Takes in This Folder (' + fullCnt + ' full take(s), ' + cueCnt + ' individual cue WAV(s) in ' + (folderCtx?.recordings_dir || 'folder') + ')';
       savedTakesList.innerHTML = '';
       takes.forEach(t => {
         const row = document.createElement('div');
-        row.className = 'flex flex-wrap items-center justify-between gap-2 bg-slate-950/80 border border-slate-800 rounded-lg px-3 py-2';
+        row.className = 'flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2 border ' +
+          (t.kind === 'full' ? 'bg-emerald-950/50 border-emerald-500/40' : 'bg-slate-950/80 border-slate-800');
         const wavLink = t.wav_url ? (' · <a href="' + t.wav_url + '" download class="text-sky-300 underline">48kHz .wav</a>') : '';
+        const durBadge = t.duration_s != null ? ('<span class="px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300 font-mono text-[11px] mr-1.5">' + fmtTime(Math.round(t.duration_s)) + ' (' + t.duration_s + 's)</span>') : '';
         row.innerHTML =
-          '<div class="min-w-0 truncate"><span class="font-mono text-slate-200">' + t.rel_path + '</span>' +
+          '<div class="min-w-0 truncate">' + durBadge + '<span class="font-mono text-slate-200">' + t.rel_path + '</span>' +
           ' <span class="text-slate-500">(' + t.size_mb + ' MB · ' + t.mtime + ')</span></div>' +
           '<div class="flex items-center gap-2">' +
-            '<audio controls preload="none" src="' + t.url + '" class="h-7"></audio>' +
+            '<audio controls preload="metadata" src="' + t.url + '" class="h-7"></audio>' +
             '<a href="' + t.url + '" download class="text-emerald-300 underline font-semibold">Download</a>' + wavLink +
           '</div>';
         savedTakesList.appendChild(row);
@@ -839,13 +843,28 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
         cueSelect.disabled = false;
         const curF = deck.cue_filter || '';
         cueSelect.innerHTML = '<option value="">All Cues (' + allCues.length + ' cues — auto-slices WAVs!)</option>';
+        const grpFrom = document.createElement('optgroup');
+        grpFrom.label = '▶ Resume Walkthrough From Cue → End';
+        allCues.forEach((ck, i) => {
+          if (i === 0) return;
+          const opt = document.createElement('option');
+          opt.value = 'from:' + ck;
+          opt.textContent = '▶ From Cue ' + String(i + 1).padStart(2, '0') + ' · ' + ck + ' → End (' + (allCues.length - i) + ' cues)';
+          if ('from:' + ck === curF) opt.selected = true;
+          grpFrom.appendChild(opt);
+        });
+        cueSelect.appendChild(grpFrom);
+
+        const grpSingle = document.createElement('optgroup');
+        grpSingle.label = '🎯 Single Cue Only';
         allCues.forEach((ck, i) => {
           const opt = document.createElement('option');
           opt.value = ck;
           opt.textContent = 'Cue ' + String(i + 1).padStart(2, '0') + ' · ' + ck;
           if (ck === curF) opt.selected = true;
-          cueSelect.appendChild(opt);
+          grpSingle.appendChild(opt);
         });
+        cueSelect.appendChild(grpSingle);
       } else {
         cueSelect.disabled = true;
         cueSelect.innerHTML = '<option value="">Full Script</option>';
