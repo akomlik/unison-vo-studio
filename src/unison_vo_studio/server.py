@@ -193,29 +193,20 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
         </div>
 
         <div class="flex flex-wrap items-center gap-3.5 text-xs">
-          <label class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 cursor-pointer" title="Mix your live DJI Mic voice directly into your AirPods alongside the Studio Guide voice (5ms low-latency CoreAudio monitor)">
-            <input id="liveMonitorChk" type="checkbox" checked class="accent-emerald-400" />
-            <span class="font-semibold">🎧 Hear My Mic</span>
-          </label>
-          <label class="flex items-center gap-1.5 text-emerald-300" title="Your live microphone volume in AirPods">
-            <span>My Mic</span>
-            <input id="micMonVolSlider" type="range" min="0.2" max="2.4" step="0.1" value="1.2" class="w-16 accent-emerald-400" />
-          </label>
-          <div class="flex items-center gap-1.5" title="Live DJI Mic input level meter">
-            <div class="w-16 h-2.5 rounded-full bg-slate-950 border border-slate-700 overflow-hidden">
-              <div id="liveVuBar" class="h-full bg-emerald-400 transition-all duration-75" style="width: 0%;"></div>
-            </div>
-            <span id="liveVuText" class="font-mono text-[10px] text-slate-400 w-12">-inf dB</span>
-          </div>
           <label class="flex items-center gap-1.5 text-sky-300" title="Studio Guide voice volume in AirPods">
-            <span>Studio</span>
-            <input id="volSlider" type="range" min="0.10" max="1.0" step="0.05" value="0.65" class="w-16 accent-sky-400" />
+            <span>Studio Vol</span>
+            <input id="volSlider" type="range" min="0.10" max="1.0" step="0.05" value="0.70" class="w-16 accent-sky-400" />
           </label>
           <label class="flex items-center gap-1.5 text-slate-400">
             <span>Pace</span>
             <input id="speedSlider" type="range" min="0.84" max="1.08" step="0.02" value="0.96" class="w-16 accent-sky-400" />
             <span id="speedLabel" class="font-mono font-bold text-white w-11">0.96×</span>
           </label>
+          <label class="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-400 cursor-pointer" title="Bluetooth AirPods add ~130ms wireless buffer delay. For AirPods Pro, leave OFF and use AirPods Transparency Mode (true 0ms acoustic voice + Studio guide). Turn ON only with wired 3.5mm/USB headphones.">
+            <input id="liveMonitorChk" type="checkbox" class="accent-emerald-400" />
+            <span>Wired Sidetone</span>
+          </label>
+          <input id="micMonVolSlider" type="range" min="0.2" max="2.4" step="0.1" value="1.1" class="hidden w-14 accent-emerald-400" title="Wired sidetone level" />
           <label id="agvsSyncWrap" class="hidden items-center gap-1.5 text-indigo-300 cursor-pointer" title="Also copy sliced per-cue WAVs straight into AGVS build cache so timeline renders pick up your human voice immediately">
             <input id="agvsSyncChk" type="checkbox" checked class="accent-indigo-400" />
             <span>Sync AGVS</span>
@@ -224,9 +215,6 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
             <input id="loopLineChk" type="checkbox" class="accent-sky-400" />
             <span>Loop</span>
           </label>
-          <span id="clockReadout" class="font-mono tabular-nums font-bold px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-sky-300">
-            00:00 / 00:00
-          </span>
         </div>
       </div>
 
@@ -272,18 +260,42 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
       <div id="synthStatusMsg" class="text-xs text-amber-300 font-medium"></div>
     </div>
 
-    <!-- Sticky ADR Countdown & Breath Sweep Bar -->
-    <div id="stickyStatusCard" class="card-surface border rounded-2xl p-3.5 space-y-2 sticky top-2 z-20 shadow-md">
-      <div class="flex items-center justify-between text-xs gap-2">
-        <span id="statusBadge" class="font-bold uppercase tracking-wider text-sky-400">
-          READY — CLICK RED "RECORD UNISON TAKE" TO RECORD MIC, OR "PRACTICE ONLY" FOR DRY RUN
+    <!-- Sticky ADR HUD: Always Pinned at Top While Teleprompter Scrolls (Live Mic Level + Stop/Record + Clock + Breath Sweep!) -->
+    <div id="stickyStatusCard" class="card-surface border rounded-2xl p-3.5 space-y-2 sticky top-2 z-30 shadow-xl backdrop-blur">
+      <div class="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+        <span id="statusBadge" class="font-bold uppercase tracking-wider text-sky-400 min-w-0 truncate">
+          READY — CLICK RED "RECORD" TO CAPTURE MIC, OR "PRACTICE" FOR DRY RUN
         </span>
-        <span id="phraseCounter" class="font-mono text-slate-400 whitespace-nowrap">Phrase 0 / 0</span>
+
+        <!-- Always-Visible Pinned Live Mic VU Meter + Quick Transport + Clock -->
+        <div class="flex flex-wrap items-center gap-2.5 ml-auto">
+          <div class="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-950/90 border border-slate-700" title="Live Microphone Input Level (stays pinned here while text scrolls!)">
+            <span class="text-[11px] font-bold text-emerald-300 whitespace-nowrap">🎙️ Mic</span>
+            <div class="w-24 sm:w-32 h-3 rounded-full bg-slate-900 border border-slate-700 overflow-hidden">
+              <div id="liveVuBar" class="h-full bg-emerald-400 transition-all duration-75" style="width: 0%;"></div>
+            </div>
+            <span id="liveVuText" class="font-mono text-[11px] font-semibold text-slate-400 w-14 text-right">-inf dB</span>
+          </div>
+
+          <button id="stickyRecordBtn" class="px-3 py-1 rounded-lg text-[11px] font-bold bg-rose-500 text-white hover:bg-rose-400 whitespace-nowrap">
+            ● Record
+          </button>
+          <button id="stickyPauseBtn" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 border border-slate-600 text-sky-300 hover:bg-slate-700 whitespace-nowrap">
+            🎧 Practice
+          </button>
+          <span id="clockReadout" class="font-mono tabular-nums font-bold px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-700 text-sky-300 whitespace-nowrap">
+            00:00 / 00:00
+          </span>
+          <span id="phraseCounter" class="font-mono text-slate-400 whitespace-nowrap">Phrase 0 / 0</span>
+        </div>
       </div>
       <div class="w-full h-2.5 rounded-full bg-slate-900 overflow-hidden">
         <div id="sweepBar" class="h-full bg-sky-400 transition-none" style="width: 0%;"></div>
       </div>
-      <div id="trackTitleLine" class="text-xs text-slate-300 truncate font-medium"></div>
+      <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+        <span id="trackTitleLine" class="truncate font-medium text-slate-300"></span>
+        <span class="hidden sm:inline text-slate-400 whitespace-nowrap">💡 AirPods Pro: use <strong>Transparency Mode</strong> for 0ms natural voice + Studio guide</span>
+      </div>
     </div>
 
     <!-- Karaoke Teleprompter Cards -->
@@ -320,6 +332,8 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
     const audioRouteStatus = document.getElementById('audioRouteStatus');
     const recordBtn = document.getElementById('recordBtn');
     const playPauseBtn = document.getElementById('playPauseBtn');
+    const stickyRecordBtn = document.getElementById('stickyRecordBtn');
+    const stickyPauseBtn = document.getElementById('stickyPauseBtn');
     const restartBtn = document.getElementById('restartBtn');
     const speedSlider = document.getElementById('speedSlider');
     const speedLabel = document.getElementById('speedLabel');
@@ -421,15 +435,15 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
           }
           if (peak < 0.00003) {
             liveVuBar.style.width = '0%';
-            liveVuText.textContent = '-inf dB';
-            liveVuText.className = 'font-mono text-[10px] text-amber-400 w-12';
+            liveVuText.textContent = isRecordingMic ? '⚠️ SILENT' : '-inf dB';
+            liveVuText.className = 'font-mono text-[11px] font-bold w-14 text-right ' + (isRecordingMic ? 'text-rose-300 animate-pulse' : 'text-amber-400');
           } else {
             const db = Math.max(-60, 20 * Math.log10(peak));
-            const pct = Math.min(100, Math.max(4, ((db + 55) / 55) * 100));
+            const pct = Math.min(100, Math.max(5, ((db + 55) / 55) * 100));
             liveVuBar.style.width = pct.toFixed(0) + '%';
             liveVuBar.className = 'h-full transition-all duration-75 ' + (db > -4 ? 'bg-amber-400' : 'bg-emerald-400');
             liveVuText.textContent = db.toFixed(0) + ' dB';
-            liveVuText.className = 'font-mono text-[10px] text-emerald-300 w-12';
+            liveVuText.className = 'font-mono text-[11px] font-semibold text-emerald-300 w-14 text-right';
           }
         }, 80);
       } catch (e) {
@@ -438,6 +452,7 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
     }
 
     liveMonitorChk.onchange = async () => {
+      micMonVolSlider.classList.toggle('hidden', !liveMonitorChk.checked);
       if (monCtx && monCtx.state === 'suspended') await monCtx.resume();
       if (!monStream && liveMonitorChk.checked) {
         await startOrRefreshLiveMicMonitor();
@@ -963,11 +978,15 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
 
     function setRecordingVisualState(active) {
       if (active) {
-        stickyStatusCard.className = 'bg-rose-950/90 border-2 border-rose-500 rounded-2xl p-3.5 space-y-2 sticky top-2 z-20 shadow-lg shadow-rose-950/50';
-        statusBadge.className = 'font-bold uppercase tracking-wider text-rose-200';
+        stickyStatusCard.className = 'bg-rose-950/95 border-2 border-rose-500 rounded-2xl p-3.5 space-y-2 sticky top-2 z-30 shadow-xl shadow-rose-950/60 backdrop-blur';
+        statusBadge.className = 'font-bold uppercase tracking-wider text-rose-200 min-w-0 truncate';
+        stickyRecordBtn.textContent = '■ Stop & Save';
+        stickyRecordBtn.className = 'px-3 py-1 rounded-lg text-[11px] font-bold bg-amber-400 text-slate-950 hover:bg-amber-300 whitespace-nowrap';
       } else {
-        stickyStatusCard.className = 'card-surface border rounded-2xl p-3.5 space-y-2 sticky top-2 z-20 shadow-md';
-        statusBadge.className = 'font-bold uppercase tracking-wider text-sky-400';
+        stickyStatusCard.className = 'card-surface border rounded-2xl p-3.5 space-y-2 sticky top-2 z-30 shadow-xl backdrop-blur';
+        statusBadge.className = 'font-bold uppercase tracking-wider text-sky-400 min-w-0 truncate';
+        stickyRecordBtn.textContent = '● Record';
+        stickyRecordBtn.className = 'px-3 py-1 rounded-lg text-[11px] font-bold bg-rose-500 text-white hover:bg-rose-400 whitespace-nowrap';
       }
     }
 
@@ -1288,18 +1307,24 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    stickyRecordBtn.onclick = () => recordBtn.click();
+    stickyPauseBtn.onclick = () => playPauseBtn.click();
+
     audio.addEventListener('play', () => {
       playPauseBtn.textContent = isRecordingMic ? '⏸ Pause Guide' : '⏸ Pause Practice';
+      stickyPauseBtn.textContent = '⏸ Pause';
       if (rafId) cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(tick);
     });
     audio.addEventListener('pause', () => {
       playPauseBtn.textContent = audio.currentTime > 0.2 ? '🎧 Resume Practice' : '🎧 Practice Only (No Mic)';
+      stickyPauseBtn.textContent = audio.currentTime > 0.2 ? '▶ Resume' : '🎧 Practice';
       if (rafId) cancelAnimationFrame(rafId);
       tick();
     });
     audio.addEventListener('ended', async () => {
       playPauseBtn.textContent = '🎧 Practice Only (No Mic)';
+      stickyPauseBtn.textContent = '🎧 Practice';
       if (isRecordingMic) await finishDirectRecording();
       if (rafId) cancelAnimationFrame(rafId);
       tick();
