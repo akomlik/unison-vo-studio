@@ -24,6 +24,7 @@ from unison_vo_studio.engine import (
     COACH_VOICES,
     discover_folder_scripts,
     find_ffmpeg,
+    get_folder_guides_dir,
     get_folder_recordings_dir,
     is_agvs_project_folder,
     list_catalog_folders,
@@ -1704,9 +1705,18 @@ class UnisonStudioHandler(http.server.BaseHTTPRequestHandler):
             if not folder_s or not sub_s:
                 self.send_error(400)
                 return
+            sub_rel = Path(sub_s)
+            if sub_rel.is_absolute() or ".." in sub_rel.parts:
+                self.send_error(403)
+                return
             folder = Path(folder_s).expanduser().resolve()
-            target = (folder / sub_s).resolve()
-            if not str(target).startswith(str(folder)):
+            target = (folder / sub_rel).resolve()
+            allowed_roots = [
+                folder,
+                get_folder_recordings_dir(folder).resolve(),
+                get_folder_guides_dir(folder).resolve(),
+            ]
+            if not any(target == root or str(target).startswith(str(root) + "/") for root in allowed_roots):
                 self.send_error(403)
                 return
             self._serve_file(target)

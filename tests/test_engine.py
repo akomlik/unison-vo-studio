@@ -82,5 +82,10 @@ def test_folder_discovery_edit_and_cue_slicing(tmp_path: Path) -> None:
     )
     assert Path(res["m4a_path"]).exists()
     assert res["sliced_cue_count"] == 2
-    assert (tmp_path / "human_vo" / "voiceover_en_cue01_open.wav").exists()
-    assert (tmp_path / "human_vo" / "voiceover_en_cue02_close.wav").exists()
+    cue1_wav = tmp_path / "human_vo" / "voiceover_en_cue01_open.wav"
+    cue2_wav = tmp_path / "human_vo" / "voiceover_en_cue02_close.wav"
+    assert cue1_wav.exists()
+    assert cue2_wav.exists()
+    # Verify AGVS studio-dry / human-vo provenance stamp so AGVS never re-applies 9.2 kHz TTS lowpass or single-pass AGC
+    assert cue1_wav.with_suffix(".wav.studio_dry").exists()
+    assert "agvs_human_vo=1" in cue1_wav.with_suffix(".wav.studio_dry").read_text(encoding="utf-8")

@@ -210,9 +210,82 @@ def is_agvs_project_folder(folder: Path) -> bool:
     )
 
 
+def _resolve_agvs_external_dirs(folder: Path) -> tuple[Optional[Path], Optional[Path]]:
+    """
+    When `folder` is an AGVS catalog project (`04_Project_Catalog/<YEAR>/<project>`), return
+    `(external_human_vo_dir, external_guides_dir)` outside Google Drive:
+      - `human_vo` -> `~/Movies/<YEAR>/<project>/human_vo` (permanent raw-media vault alongside camera footage)
+      - `guides`   -> `~/Movies/Cache_And_Previews/build/<YEAR>/<project>/guides` (regenerable TTS scratch)
+    Returns `(None, None)` for non-catalog or standalone script folders.
+    """
+    try:
+        from agvs_core.config import (
+            get_project_build_scratch_dir,
+            is_catalog_project_dir,
+            resolve_project_raw_media_dir,
+        )
+
+        if not is_catalog_project_dir(folder):
+            return (None, None)
+        raw_dir = resolve_project_raw_media_dir(folder, create_if_hot_parent_exists=True)
+        ext_human = (raw_dir / "human_vo") if raw_dir is not None else None
+        ext_guides = get_project_build_scratch_dir(folder, create=True) / "guides"
+        return (ext_human, ext_guides)
+    except Exception:
+        return (None, None)
+
+
+def _ensure_symlinked_vault_dir(link_path: Path, target_dir: Path) -> Path:
+    """
+    Ensure `link_path` inside Google Drive is a 0-byte directory symlink pointing to `target_dir`
+    (migrating any pre-existing files from a real `link_path` directory into `target_dir` without data loss).
+    """
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink():
+        try:
+            if link_path.resolve() == target_dir.resolve():
+                return link_path
+        except OSError:
+            pass
+        link_path.unlink(missing_ok=True)
+    elif link_path.exists():
+        if link_path.is_dir():
+            for child in list(link_path.iterdir()):
+                dest = target_dir / child.name
+                if dest.exists():
+                    if child.is_file() and child.stat().st_mtime > dest.stat().st_mtime:
+                        shutil.copy2(child, dest)
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+                else:
+                    shutil.move(str(child), str(dest))
+            shutil.rmtree(link_path, ignore_errors=True)
+        else:
+            link_path.unlink(missing_ok=True)
+    link_path.symlink_to(target_dir, target_is_directory=True)
+    return link_path
+
+
+def get_folder_guides_dir(folder: Path) -> Path:
+    """Determines where regenerable Karaoke TTS diction guides save (external build scratch for AGVS catalog projects)."""
+    folder = folder.expanduser().resolve()
+    if is_agvs_project_folder(folder):
+        _, ext_guides = _resolve_agvs_external_dirs(folder)
+        if ext_guides is not None:
+            return _ensure_symlinked_vault_dir(folder / "guides", ext_guides)
+    return folder / "guides"
+
+
 def get_folder_recordings_dir(folder: Path, script_kind: str = "narration_json") -> Path:
-    """Determines where human recordings save inside the opened folder."""
+    """Determines where human recordings save (symlinked to `~/Movies/<YEAR>/<project>/human_vo` for AGVS catalog projects)."""
+    folder = folder.expanduser().resolve()
     if script_kind == "narration_json" or (folder / "narration_scripts.json").exists():
+        if is_agvs_project_folder(folder):
+            ext_human, _ = _resolve_agvs_external_dirs(folder)
+            if ext_human is not None:
+                return _ensure_symlinked_vault_dir(folder / "human_vo", ext_human)
         return folder / "human_vo"
     if (folder / "recordings").exists():
         return folder / "recordings"
@@ -729,7 +802,7 @@ def synthesize_deck_guide(
 ) -> dict[str, Any]:
     """Synthesizes a timed Karaoke guide (.m4a + .manifest.json) inside `<folder>/guides/`."""
     folder = folder.expanduser().resolve()
-    guides_dir = folder / "guides"
+    guides_dir = get_folder_guides_dir(folder)
     guides_dir.mkdir(parents=True, exist_ok=True)
     PHRASE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -1019,6 +1092,8 @@ def _two_pass_human_loudnorm_wav(
             "1",
             "-c:a",
             "pcm_s16le",
+            "-metadata",
+            "comment=agvs_studio_dry=1;agvs_human_vo=1",
             str(dest_wav),
         ],
         capture_output=True,
@@ -1039,11 +1114,17 @@ def _two_pass_human_loudnorm_wav(
                 "1",
                 "-c:a",
                 "pcm_s16le",
+                "-metadata",
+                "comment=agvs_studio_dry=1;agvs_human_vo=1",
                 str(dest_wav),
             ],
             check=True,
             capture_output=True,
         )
+    try:
+        dest_wav.with_suffix(dest_wav.suffix + ".studio_dry").write_text("agvs_human_vo=1\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _sync_cue_to_agvs_build_cache(folder: Path, lang: str, cue_key: str, src_wav: Path) -> Optional[str]:
@@ -1053,6 +1134,7 @@ def _sync_cue_to_agvs_build_cache(folder: Path, lang: str, cue_key: str, src_wav
         dest_scr = resolve_project_scratch_file(folder, f"voiceover_{lang}_{cue_key}.wav", for_write=True)
         dest_scr.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_wav, dest_scr)
+        dest_scr.with_suffix(dest_scr.suffix + ".studio_dry").write_text("agvs_human_vo=1\n", encoding="utf-8")
         # Invalidate stale *_paced.wav so next AGVS build re-paces from human voice!
         paced_scr = resolve_project_scratch_file(folder, f"voiceover_{lang}_{cue_key}_paced.wav", for_write=False)
         if paced_scr.exists():
