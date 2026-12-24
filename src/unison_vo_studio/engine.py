@@ -911,6 +911,123 @@ def _choose_dji_channel_pan_filter(wav_path: Path) -> str:
     return ""
 
 
+# Transparent acoustic vocal conditioning for REAL 48 kHz human condenser mic takes
+# (No 9.2 kHz TTS lowpass, no FFT spectral gating, and NO embedded single-pass loudnorm!)
+HUMAN_VO_CLEAN_EQ_CHAIN = (
+    "highpass=f=80,"
+    "equalizer=f=220:width_type=q:w=1.4:g=-1.5,"
+    "acompressor=threshold=-19dB:ratio=1.75:attack=18:release=220:makeup=1.0dB"
+)
+
+
+def _measure_raw_wav_peak_and_clips(wav_path: Path) -> tuple[float, int]:
+    """Measures raw input peak dBFS and hard-clipped sample count (>= 32760) on 16-bit PCM WAV."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return (-12.0, 0)
+            raw = wf.readframes(wf.getnframes())
+        n = len(raw) // 2
+        if n == 0:
+            return (-99.0, 0)
+        samples = struct.unpack(f"<{n}h", raw)
+        max_abs = 0
+        clipped = 0
+        for s in samples:
+            a = abs(s)
+            if a > max_abs:
+                max_abs = a
+            if a >= 32760:
+                clipped += 1
+        if max_abs == 0:
+            return (-99.0, 0)
+        return (round(20.0 * math.log10(max_abs / 32767.0), 1), clipped)
+    except Exception:
+        return (-12.0, 0)
+
+
+def _two_pass_human_loudnorm_wav(
+    ffmpeg_bin: str,
+    src_wav: Path,
+    dest_wav: Path,
+    pre_filter: str,
+    ss_args: list[str],
+    t_args: Optional[list[str]] = None,
+) -> None:
+    """
+    True 2-pass linear EBU R128 mastering (`linear=true`, I=-16.0 LUFS, TP=-1.5 dBTP, LRA=11.0).
+    Avoids single-pass AGC limiter pumping/clipping and preserves natural vocal crest factor!
+    """
+    t_part = t_args or []
+    pass1_af = f"{pre_filter},loudnorm=I=-16.0:TP=-1.5:LRA=11.0:print_format=json"
+    p1 = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", *ss_args, *t_part, "-i", str(src_wav), "-af", pass1_af, "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+    )
+    m = re.search(r"\{\s*\"input_i\"\s*:[\s\S]*?\}", p1.stderr or "")
+    pass2_af = f"{pre_filter},loudnorm=I=-16.0:TP=-1.5:LRA=11.0"
+    if m:
+        try:
+            stats = json.loads(m.group(0))
+            in_i = float(stats["input_i"])
+            if math.isfinite(in_i) and in_i > -70.0:
+                pass2_af = (
+                    f"{pre_filter},"
+                    f"loudnorm=I=-16.0:TP=-1.5:LRA=11.0:linear=true:"
+                    f"measured_I={stats['input_i']}:"
+                    f"measured_TP={stats['input_tp']}:"
+                    f"measured_LRA={stats['input_lra']}:"
+                    f"measured_thresh={stats['input_thresh']}:"
+                    f"offset={stats['target_offset']}"
+                )
+        except Exception:
+            pass
+
+    r2 = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-y",
+            *ss_args,
+            *t_part,
+            "-i",
+            str(src_wav),
+            "-af",
+            pass2_af,
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(dest_wav),
+        ],
+        capture_output=True,
+    )
+    if r2.returncode != 0 or not dest_wav.exists() or dest_wav.stat().st_size < 1024:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-y",
+                "-i",
+                str(src_wav),
+                "-af",
+                f"{pre_filter},loudnorm=I=-16.0:TP=-1.5:LRA=11.0",
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(dest_wav),
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+
 def _sync_cue_to_agvs_build_cache(folder: Path, lang: str, cue_key: str, src_wav: Path) -> Optional[str]:
     try:
         from agvs_core.config import resolve_project_scratch_file
@@ -948,7 +1065,6 @@ def master_take_into_folder(
     out_dir = get_folder_recordings_dir(folder, script_kind)
     out_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg_bin = find_ffmpeg()
-    dry_filter = get_dry_core_filter()
 
     raw_dur_s = 0.0
     try:
@@ -957,6 +1073,7 @@ def master_take_into_folder(
     except Exception:
         raw_dur_s = 0.0
 
+    raw_peak_db, raw_clipped_samples = _measure_raw_wav_peak_and_clips(raw_wav)
     pan_prefix = _choose_dji_channel_pan_filter(raw_wav)
     rate = max(0.5, min(1.5, float(playback_rate or 1.0)))
     eff_trim = (trim_countdown_s / rate) if trim_countdown_s > 0 else 0.0
@@ -970,23 +1087,14 @@ def master_take_into_folder(
         out_wav = out_dir / f"{clean_base}_Mastered_16LUFS.wav"
         out_m4a = out_dir / f"{clean_base}_Mastered_16LUFS.m4a"
 
-    af_chain = (
-        f"{pan_prefix}highpass=f=85, "
-        f"silenceremove=start_periods=1:start_silence=0.08:start_threshold=-46dB, "
-        f"{dry_filter}, "
-        f"loudnorm=I=-16.0:TP=-1.5:LRA=9.0"
+    pre_full = (
+        f"{pan_prefix}"
+        f"silenceremove=start_periods=1:start_silence=0.08:start_threshold=-46dB,"
+        f"{HUMAN_VO_CLEAN_EQ_CHAIN}"
     )
-    ss_args = ["-ss", f"{eff_trim:.2f}"] if eff_trim > 0 else []
-    r_full = subprocess.run(
-        [ffmpeg_bin, "-y", *ss_args, "-i", str(raw_wav), "-af", af_chain, "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(out_wav)],
-        capture_output=True,
-    )
-    if r_full.returncode != 0 or not out_wav.exists() or out_wav.stat().st_size < 1024:
-        subprocess.run(
-            [ffmpeg_bin, "-y", "-i", str(raw_wav), "-af", af_chain, "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(out_wav)],
-            check=True,
-            capture_output=True,
-        )
+    ss_args = ["-ss", f"{eff_trim:.2f}"] if (eff_trim > 0 and raw_dur_s > eff_trim + 0.5) else []
+    _two_pass_human_loudnorm_wav(ffmpeg_bin, raw_wav, out_wav, pre_full, ss_args)
+
     subprocess.run(
         [ffmpeg_bin, "-y", "-i", str(out_wav), "-c:a", "aac", "-b:a", "192k", str(out_m4a)],
         check=True,
@@ -1004,12 +1112,11 @@ def master_take_into_folder(
             if scr:
                 agvs_synced.append(scr)
     elif cue_windows:
-        cue_af = (
-            f"{pan_prefix}highpass=f=85, "
+        pre_cue = (
+            f"{pan_prefix}"
             f"silenceremove=start_periods=1:start_silence=0.06:start_threshold=-45dB:"
-            f"stop_periods=1:stop_silence=0.14:stop_threshold=-46dB, "
-            f"{dry_filter}, "
-            f"loudnorm=I=-16.0:TP=-1.5:LRA=9.0"
+            f"stop_periods=1:stop_silence=0.14:stop_threshold=-46dB,"
+            f"{HUMAN_VO_CLEAN_EQ_CHAIN}"
         )
         audio_play_offset_s = 0.18
         for cw in cue_windows:
@@ -1022,29 +1129,18 @@ def master_take_into_folder(
                 continue
             cue_dur = max(0.5, w_end - w_start)
             cue_wav = out_dir / f"voiceover_{lang}_{ck}.wav"
-            r_slice = subprocess.run(
-                [
+            try:
+                _two_pass_human_loudnorm_wav(
                     ffmpeg_bin,
-                    "-y",
-                    "-ss",
-                    f"{w_start:.3f}",
-                    "-t",
-                    f"{cue_dur:.3f}",
-                    "-i",
-                    str(raw_wav),
-                    "-af",
-                    cue_af,
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(cue_wav),
-                ],
-                capture_output=True,
-            )
-            if r_slice.returncode == 0 and cue_wav.exists() and cue_wav.stat().st_size > 2048:
+                    raw_wav,
+                    cue_wav,
+                    pre_cue,
+                    ["-ss", f"{w_start:.3f}"],
+                    ["-t", f"{cue_dur:.3f}"],
+                )
+            except Exception:
+                continue
+            if cue_wav.exists() and cue_wav.stat().st_size > 2048:
                 sliced_cues.append(cue_wav.name)
                 if is_agvs and sync_agvs_build:
                     scr = _sync_cue_to_agvs_build_cache(folder, lang, ck, cue_wav)
@@ -1063,6 +1159,8 @@ def master_take_into_folder(
         "wav_url": f"/api/file?folder={q_folder}&sub={urllib.parse.quote(rel_sub_wav, safe='')}&v={mtime_tag}",
         "sliced_cue_count": len(sliced_cues),
         "agvs_synced_count": len(agvs_synced),
+        "raw_peak_db": raw_peak_db,
+        "raw_clipped_samples": raw_clipped_samples,
     }
 
 

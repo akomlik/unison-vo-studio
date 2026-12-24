@@ -69,6 +69,40 @@ class MacCoreAudioBridge:
             return int(sz.value // 4)
         return 0
 
+    def get_input_gain(self, dev_id: int) -> tuple[Optional[float], bool]:
+        """Returns (gain_scalar_0_to_1, is_settable) for a CoreAudio input device."""
+        for elem in (0, 1, 2):
+            for sel in ("volm", "vmvc"):
+                addr = _AudioObjectPropertyAddress(_fourcc(sel), _fourcc("inpt"), elem)
+                if self._ca.AudioObjectHasProperty(int(dev_id), ctypes.byref(addr)):
+                    val = ctypes.c_float(0.0)
+                    sz = ctypes.c_uint32(4)
+                    st = self._ca.AudioObjectGetPropertyData(
+                        int(dev_id), ctypes.byref(addr), 0, None, ctypes.byref(sz), ctypes.byref(val)
+                    )
+                    writable = ctypes.c_uint8(0)
+                    self._ca.AudioObjectIsPropertySettable(int(dev_id), ctypes.byref(addr), ctypes.byref(writable))
+                    if st == 0:
+                        return (round(float(val.value), 3), bool(writable.value))
+        return (None, False)
+
+    def set_input_gain(self, dev_id: int, gain_scalar: float) -> Optional[float]:
+        """Sets hardware/CoreAudio input volume scalar (0.05..1.00) on the given input device."""
+        clamped = max(0.05, min(1.0, float(gain_scalar)))
+        applied = False
+        for elem in (0, 1, 2):
+            for sel in ("volm", "vmvc"):
+                addr = _AudioObjectPropertyAddress(_fourcc(sel), _fourcc("inpt"), elem)
+                if self._ca.AudioObjectHasProperty(int(dev_id), ctypes.byref(addr)):
+                    writable = ctypes.c_uint8(0)
+                    self._ca.AudioObjectIsPropertySettable(int(dev_id), ctypes.byref(addr), ctypes.byref(writable))
+                    if writable.value:
+                        val = ctypes.c_float(clamped)
+                        if self._ca.AudioObjectSetPropertyData(int(dev_id), ctypes.byref(addr), 0, None, 4, ctypes.byref(val)) == 0:
+                            applied = True
+        new_val, _ = self.get_input_gain(int(dev_id))
+        return new_val if applied else new_val
+
     def snapshot(self) -> dict[str, Any]:
         addr = _AudioObjectPropertyAddress(_fourcc("dev#"), _fourcc("glob"), 0)
         sz = ctypes.c_uint32(0)
@@ -95,6 +129,7 @@ class MacCoreAudioBridge:
             is_airpods = "airpods" in name.lower()
 
             if in_cnt > 0:
+                gain_val, gain_settable = self.get_input_gain(d_id)
                 if is_dji:
                     disp = f"DJI Mic — {name} (USB 48kHz)"
                 elif is_airpods:
@@ -114,6 +149,8 @@ class MacCoreAudioBridge:
                         "is_usb_mic": is_usb_mic,
                         "is_airpods": is_airpods,
                         "is_default": d_id == def_in,
+                        "gain": gain_val,
+                        "gain_settable": gain_settable,
                     }
                 )
 
@@ -168,7 +205,12 @@ class MacCoreAudioBridge:
                 if non_bt:
                     new_in = non_bt["id"]
         if new_out or new_in:
-            return self.set_routing(input_id=new_in, output_id=new_out)
+            snap = self.set_routing(input_id=new_in, output_id=new_out)
+        # If DJI USB receiver gain is pegged at >= 0.98 (100% max clips close speech!), tame to 0.72 default headroom
+        active_dji = next((i for i in snap["inputs"] if i["is_dji"]), None)
+        if active_dji and active_dji.get("gain_settable") and (active_dji.get("gain") or 0.0) >= 0.98:
+            self.set_input_gain(active_dji["id"], 0.72)
+            snap = self.snapshot()
         return snap
 
 

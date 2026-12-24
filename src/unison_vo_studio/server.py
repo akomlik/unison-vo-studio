@@ -267,14 +267,18 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
           READY — CLICK RED "RECORD" TO CAPTURE MIC, OR "PRACTICE" FOR DRY RUN
         </span>
 
-        <!-- Always-Visible Pinned Live Mic VU Meter + Quick Transport + Clock -->
-        <div class="flex flex-wrap items-center gap-2.5 ml-auto">
-          <div class="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-950/90 border border-slate-700" title="Live Microphone Input Level (stays pinned here while text scrolls!)">
+        <!-- Always-Visible Pinned Live Mic VU Meter + Hardware Mic Gain Slider + Quick Transport + Clock -->
+        <div class="flex flex-wrap items-center gap-2 ml-auto">
+          <div class="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-950/90 border border-slate-700" title="Live Microphone Input Level &amp; Hardware CoreAudio Input Gain (stays pinned while text scrolls!)">
             <span class="text-[11px] font-bold text-emerald-300 whitespace-nowrap">🎙️ Mic</span>
-            <div class="w-24 sm:w-32 h-3 rounded-full bg-slate-900 border border-slate-700 overflow-hidden">
+            <div class="w-20 sm:w-28 h-3 rounded-full bg-slate-900 border border-slate-700 overflow-hidden">
               <div id="liveVuBar" class="h-full bg-emerald-400 transition-all duration-75" style="width: 0%;"></div>
             </div>
             <span id="liveVuText" class="font-mono text-[11px] font-semibold text-slate-400 w-14 text-right">-inf dB</span>
+            <span class="text-slate-600">|</span>
+            <span class="text-[10px] text-slate-400 whitespace-nowrap">Gain</span>
+            <input id="hwMicGainSlider" type="range" min="0.15" max="1.0" step="0.02" value="0.72" class="w-16 sm:w-20 accent-rose-400" title="macOS Hardware Microphone Input Volume (65–75% recommended to prevent ADC clipping!)" />
+            <span id="hwMicGainLabel" class="font-mono text-[11px] font-bold text-rose-300 w-9 text-right">72%</span>
           </div>
 
           <button id="stickyRecordBtn" class="px-3 py-1 rounded-lg text-[11px] font-bold bg-rose-500 text-white hover:bg-rose-400 whitespace-nowrap">
@@ -342,6 +346,8 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
     const micMonVolSlider = document.getElementById('micMonVolSlider');
     const liveVuBar = document.getElementById('liveVuBar');
     const liveVuText = document.getElementById('liveVuText');
+    const hwMicGainSlider = document.getElementById('hwMicGainSlider');
+    const hwMicGainLabel = document.getElementById('hwMicGainLabel');
     const agvsSyncWrap = document.getElementById('agvsSyncWrap');
 
     // Low-Latency (5.3ms) WebAudio Live Sidetone Mixer (My Mic -> Both AirPods Ears + Live VU Meter)
@@ -425,6 +431,7 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
 
         if (monVuTimer) clearInterval(monVuTimer);
         const timeBuf = new Float32Array(monAnalyser.fftSize);
+        let clipHoldUntil = 0;
         monVuTimer = setInterval(() => {
           if (!monAnalyser) return;
           monAnalyser.getFloatTimeDomainData(timeBuf);
@@ -433,17 +440,25 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
             const a = Math.abs(timeBuf[i]);
             if (a > peak) peak = a;
           }
+          const now = Date.now();
           if (peak < 0.00003) {
             liveVuBar.style.width = '0%';
-            liveVuText.textContent = isRecordingMic ? '⚠️ SILENT' : '-inf dB';
-            liveVuText.className = 'font-mono text-[11px] font-bold w-14 text-right ' + (isRecordingMic ? 'text-rose-300 animate-pulse' : 'text-amber-400');
+            if (now < clipHoldUntil) {
+              liveVuText.textContent = 'CLIP! ↓';
+              liveVuText.className = 'font-mono text-[11px] font-bold text-rose-400 w-14 text-right';
+            } else {
+              liveVuText.textContent = isRecordingMic ? '⚠️ SILENT' : '-inf dB';
+              liveVuText.className = 'font-mono text-[11px] font-bold w-14 text-right ' + (isRecordingMic ? 'text-rose-300 animate-pulse' : 'text-amber-400');
+            }
           } else {
             const db = Math.max(-60, 20 * Math.log10(peak));
+            if (db >= -1.2) clipHoldUntil = now + 2500;
             const pct = Math.min(100, Math.max(5, ((db + 55) / 55) * 100));
             liveVuBar.style.width = pct.toFixed(0) + '%';
-            liveVuBar.className = 'h-full transition-all duration-75 ' + (db > -4 ? 'bg-amber-400' : 'bg-emerald-400');
-            liveVuText.textContent = db.toFixed(0) + ' dB';
-            liveVuText.className = 'font-mono text-[11px] font-semibold text-emerald-300 w-14 text-right';
+            const isClip = now < clipHoldUntil;
+            liveVuBar.className = 'h-full transition-all duration-75 ' + (isClip ? 'bg-rose-500' : (db > -5 ? 'bg-amber-400' : 'bg-emerald-400'));
+            liveVuText.textContent = isClip ? 'CLIP! ↓' : (db.toFixed(0) + ' dB');
+            liveVuText.className = 'font-mono text-[11px] font-semibold w-14 text-right ' + (isClip ? 'text-rose-400 font-bold' : (db > -5 ? 'text-amber-300' : 'text-emerald-300'));
           }
         }, 80);
       } catch (e) {
@@ -516,14 +531,28 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
         outSelect.appendChild(opt);
       });
       micSelect.innerHTML = '';
+      let activeInObj = null;
       (snap.inputs || []).forEach(i => {
         const opt = document.createElement('option');
         opt.value = String(i.id);
         opt.dataset.rawName = i.name;
+        opt.dataset.gain = i.gain != null ? String(i.gain) : '';
+        opt.dataset.gainSettable = i.gain_settable ? '1' : '0';
         opt.textContent = i.display_label;
-        if (i.is_default) opt.selected = true;
+        if (i.is_default) {
+          opt.selected = true;
+          activeInObj = i;
+        }
         micSelect.appendChild(opt);
       });
+      if (activeInObj && activeInObj.gain != null) {
+        hwMicGainSlider.disabled = !activeInObj.gain_settable;
+        hwMicGainSlider.value = String(activeInObj.gain);
+        hwMicGainLabel.textContent = Math.round(activeInObj.gain * 100) + '%';
+      } else {
+        hwMicGainSlider.disabled = true;
+        hwMicGainLabel.textContent = 'Fixed';
+      }
       if (msg) {
         audioRouteStatus.textContent = msg;
         audioRouteStatus.classList.remove('hidden');
@@ -1012,6 +1041,12 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
         if (res.error) throw new Error(res.error);
         if (res.takes) renderSavedTakes(res.takes);
         let extra = '';
+        if (res.raw_peak_db !== undefined) {
+          const clipWarn = (res.raw_clipped_samples || 0) > 5
+            ? ('⚠️ Raw mic hit ' + res.raw_peak_db + ' dBFS (' + res.raw_clipped_samples + ' clipped samples — lower Mic Gain slider ~10%!)')
+            : ('🎙️ Clean Headroom: Raw Mic Peak ' + res.raw_peak_db + ' dBFS (0 clips ✓) → 2-Pass Linear R128 (-16.0 LUFS)');
+          extra += '<div class="text-[11px] text-emerald-200 mt-0.5">' + clipWarn + '</div>';
+        }
         if (res.sliced_cue_count > 0) {
           extra += '<div class="text-[11px] text-indigo-200 mt-1">✂️ Auto-sliced ' + res.sliced_cue_count + ' per-cue WAV(s) into <code>' + res.output_dir + '/</code></div>';
         }
@@ -1145,6 +1180,41 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
       renderAudioSnapshot(snap, '✓ macOS Input locked to: ' + (micSelect.options[micSelect.selectedIndex]?.textContent || ''));
       await startOrRefreshLiveMicMonitor();
     };
+    let gainDebounce = null;
+    hwMicGainSlider.oninput = () => {
+      const g = parseFloat(hwMicGainSlider.value || '0.72');
+      hwMicGainLabel.textContent = Math.round(g * 100) + '%';
+      if (gainDebounce) clearTimeout(gainDebounce);
+      gainDebounce = setTimeout(async () => {
+        const devId = parseInt(micSelect.value || '0', 10);
+        if (!devId) return;
+        await fetch('/api/mic_gain', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ input_id: devId, gain: g })
+        });
+      }, 60);
+    };
+
+    // Auto-reclaim DJI USB Mic & AirPods Stereo whenever Bluetooth/USB hardware connects mid-session!
+    if (navigator.mediaDevices) {
+      navigator.mediaDevices.addEventListener('devicechange', async () => {
+        if (isRecordingMic) return;
+        try {
+          const r = await fetch('/api/system_audio', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ auto_lock: true })
+          });
+          const snap = await r.json();
+          const curOut = (snap.outputs || []).find(o => o.is_default)?.display_label || '';
+          const curIn = (snap.inputs || []).find(i => i.is_default)?.display_label || '';
+          renderAudioSnapshot(snap, '🔄 Auto-routed on device change: Output → ' + curOut + '  |  Input → ' + curIn);
+          await startOrRefreshLiveMicMonitor();
+        } catch (_) {}
+      });
+    }
+
     lockAudioBtn.onclick = async () => {
       const r = await fetch('/api/system_audio', {
         method: 'POST',
@@ -1563,8 +1633,22 @@ class UnisonStudioHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
+            if p == "/api/mic_gain":
+                dev_id = int(req["input_id"])
+                new_g = CORE_AUDIO.set_input_gain(dev_id, float(req["gain"]))
+                self._send_json({"input_id": dev_id, "gain": new_g, "audio": CORE_AUDIO.snapshot()})
+                return
+
             if p == "/api/record_start":
-                dev_name = req.get("device_name") or "Wireless Mic Rx"
+                # Guard against macOS Bluetooth hijacking input to AirPods 16kHz SCO headset mic when DJI/USB mic exists!
+                snap = CORE_AUDIO.snapshot()
+                req_dev = req.get("device_name") or ""
+                dji_or_usb = next((i for i in snap["inputs"] if i["is_dji"] or i["is_usb_mic"]), None)
+                if ("airpods" in req_dev.lower() or not any(i["name"] == req_dev for i in snap["inputs"])) and dji_or_usb:
+                    CORE_AUDIO.set_routing(input_id=dji_or_usb["id"])
+                    dev_name = dji_or_usb["name"]
+                else:
+                    dev_name = req_dev or (dji_or_usb["name"] if dji_or_usb else "MacBook Air Microphone")
                 meta = {
                     "folder": req["folder"],
                     "script_kind": req.get("script_kind") or "narration_json",
