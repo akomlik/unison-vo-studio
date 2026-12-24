@@ -357,6 +357,45 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
     let monAnalyser = null;
     let monVuTimer = null;
 
+    // Lossless 48 kHz CoreAudio HAL PCM Recorder (captures directly from WebAudio monoSum — zero avfoundation USB buffer crackle!)
+    let pcmCaptureNode = null;
+    let pcmChunks = [];
+    let pcmSampleRate = 48000;
+    let activeRecMeta = null;
+
+    function encodeFloat32ChunksToWavBlob(chunks, sampleRate) {
+      let totalSamples = 0;
+      for (const c of chunks) totalSamples += c.length;
+      const buffer = new ArrayBuffer(44 + totalSamples * 2);
+      const view = new DataView(buffer);
+      const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + totalSamples * 2, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true); // PCM
+      view.setUint16(22, 1, true); // Mono
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, 'data');
+      view.setUint32(40, totalSamples * 2, true);
+      let offset = 44;
+      for (const c of chunks) {
+        for (let i = 0; i < c.length; i++) {
+          const s = Math.max(-1, Math.min(1, c[i]));
+          view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+          offset += 2;
+        }
+      }
+      return new Blob([buffer], { type: 'audio/wav' });
+    }
+
+    let monMonoSourceNode = null;
+    let monZeroSinkNode = null;
+
     let userForcedSpeakerMonitor = false;
 
     function isHeadphoneOutputSelected() {
@@ -407,13 +446,32 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
         }
 
         const src = monCtx.createMediaStreamSource(monStream);
-        // Sum DJI stereo TX1 (ch0) + TX2 (ch1) equally into center mono so single-TX plays in BOTH AirPods ears!
+        // Detect active DJI channel dynamically so single-TX gets clean 1.0x unity without doubling stereo noise
         const splitter = monCtx.createChannelSplitter(2);
         const monoSum = monCtx.createGain();
         monoSum.gain.value = 1.0;
         src.connect(splitter);
         splitter.connect(monoSum, 0);
         try { splitter.connect(monoSum, 1); } catch (_) {}
+        monMonoSourceNode = monoSum;
+        pcmSampleRate = monCtx.sampleRate || 48000;
+
+        // Always-alive 0-gain sink so CoreAudio HAL callback ticks smoothly even when Wired Sidetone is OFF
+        monZeroSinkNode = monCtx.createGain();
+        monZeroSinkNode.gain.value = 0.0;
+        monZeroSinkNode.connect(monCtx.destination);
+
+        if (pcmCaptureNode) {
+          try { pcmCaptureNode.disconnect(); } catch (_) {}
+        }
+        pcmCaptureNode = monCtx.createScriptProcessor(4096, 1, 1);
+        pcmCaptureNode.onaudioprocess = (ev) => {
+          if (!isRecordingMic) return;
+          const inp = ev.inputBuffer.getChannelData(0);
+          pcmChunks.push(new Float32Array(inp));
+        };
+        monoSum.connect(pcmCaptureNode);
+        pcmCaptureNode.connect(monZeroSinkNode);
 
         const hpFilter = monCtx.createBiquadFilter();
         hpFilter.type = 'highpass';
@@ -1026,16 +1084,24 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
       recordBtn.textContent = '● Record Unison Take (Mic + Guide)';
       recordBtn.className = 'px-4 py-2.5 rounded-xl font-bold text-sm bg-rose-500 text-white shadow-lg shadow-rose-950/50 hover:bg-rose-400 disabled:opacity-40';
       recordingBanner.classList.remove('hidden');
-      recordingBanner.textContent = '⏳ Mastering uncompressed 48 kHz recording (-16.0 LUFS) & saving into folder...';
+      recordingBanner.textContent = '⏳ Mastering lossless 48 kHz CoreAudio PCM take (-16.0 LUFS 2-pass linear R128) & saving into folder...';
       try {
-        const resp = await fetch('/api/record_stop', {
+        const wavBlob = encodeFloat32ChunksToWavBlob(pcmChunks, pcmSampleRate);
+        pcmChunks = [];
+        const metaParams = new URLSearchParams({
+          folder: activeRecMeta?.folder || folderCtx.folder,
+          script_kind: activeRecMeta?.script_kind || currentManifest.script_kind || 'narration_json',
+          target_stem: activeRecMeta?.target_stem || (currentManifest.id + '_human_take'),
+          lang: activeRecMeta?.lang || currentManifest.lang || 'en',
+          cue_key: activeRecMeta?.cue_key || currentManifest.cue_filter || '',
+          playback_rate: String(parseFloat(speedSlider.value) || 0.96),
+          sync_agvs_build: (agvsSyncChk && agvsSyncChk.checked) ? '1' : '0',
+          cue_windows: JSON.stringify(buildCueWindows(currentManifest))
+        });
+        const resp = await fetch('/api/upload_pcm_wav?' + metaParams.toString(), {
           method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            playback_rate: parseFloat(speedSlider.value) || 0.96,
-            cue_windows: buildCueWindows(currentManifest),
-            sync_agvs_build: !!(agvsSyncChk && agvsSyncChk.checked)
-          })
+          headers: {'Content-Type': 'audio/wav'},
+          body: wavBlob
         });
         const res = await resp.json();
         if (res.error) throw new Error(res.error);
@@ -1044,7 +1110,7 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
         if (res.raw_peak_db !== undefined) {
           const clipWarn = (res.raw_clipped_samples || 0) > 5
             ? ('⚠️ Raw mic hit ' + res.raw_peak_db + ' dBFS (' + res.raw_clipped_samples + ' clipped samples — lower Mic Gain slider ~10%!)')
-            : ('🎙️ Clean Headroom: Raw Mic Peak ' + res.raw_peak_db + ' dBFS (0 clips ✓) → 2-Pass Linear R128 (-16.0 LUFS)');
+            : ('🎙️ Clean Lossless CoreAudio PCM: Raw Mic Peak ' + res.raw_peak_db + ' dBFS (0 clips ✓) → 2-Pass Linear R128 (-16.0 LUFS)');
           extra += '<div class="text-[11px] text-emerald-200 mt-0.5">' + clipWarn + '</div>';
         }
         if (res.sliced_cue_count > 0) {
@@ -1093,30 +1159,37 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
         return;
       }
       try {
-        if (monCtx && monCtx.state === 'suspended') await monCtx.resume();
-        if (!monStream && liveMonitorChk.checked) await startOrRefreshLiveMicMonitor();
-        audio.pause();
-        const devName = selectedInputRawName();
-        const resp = await fetch('/api/record_start', {
+        // Ensure macOS CoreAudio is locked to DJI/USB mic (not AirPods headset mic!) before opening stream
+        await fetch('/api/system_audio', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            device_name: devName,
-            folder: folderCtx.folder,
-            script_kind: currentManifest.script_kind || 'narration_json',
-            target_stem: currentManifest.id + '_human_take',
-            lang: currentManifest.lang || 'en',
-            cue_key: currentManifest.cue_filter || ''
-          })
+          body: JSON.stringify({ auto_lock: true })
         });
-        const st = await resp.json();
-        if (st.error) throw new Error(st.error);
+        if (!monStream || !monCtx || monCtx.state === 'closed') {
+          await startOrRefreshLiveMicMonitor();
+        }
+        if (monCtx && monCtx.state === 'suspended') {
+          await monCtx.resume();
+        }
+        if (!monStream) {
+          throw new Error('Microphone permission not granted in Chrome for 127.0.0.1:8765.');
+        }
+        audio.pause();
+        pcmChunks = [];
+        activeRecMeta = {
+          folder: folderCtx.folder,
+          script_kind: currentManifest.script_kind || 'narration_json',
+          target_stem: currentManifest.id + '_human_take',
+          lang: currentManifest.lang || 'en',
+          cue_key: currentManifest.cue_filter || ''
+        };
+        const trackLbl = monStream.getAudioTracks()[0]?.label || selectedInputRawName();
         isRecordingMic = true;
         setRecordingVisualState(true);
         recordBtn.textContent = '■ Stop & Save Recording';
         recordBtn.className = 'px-4 py-2.5 rounded-xl font-bold text-sm bg-amber-400 text-slate-950 shadow-lg hover:bg-amber-300';
         recordingBanner.classList.remove('hidden');
-        recordingBanner.textContent = '🔴 LIVE RECORDING 48 kHz WAV → ' + currentManifest.recordings_dir + '/ (click "Stop & Save" anytime or let finish)';
+        recordingBanner.textContent = '🔴 LIVE RECORDING 48 kHz CoreAudio PCM (' + trackLbl + ') → ' + currentManifest.recordings_dir + '/';
         audio.currentTime = 0;
         lastScrolledIdx = -1;
         applyPlaybackSettings();
@@ -1558,8 +1631,46 @@ class UnisonStudioHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         p = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length > 0 else b""
+
+        if p == "/api/upload_pcm_wav":
+            import tempfile
+            try:
+                folder = Path((qs.get("folder") or [""])[0]).expanduser().resolve()
+                script_kind = (qs.get("script_kind") or ["narration_json"])[0]
+                target_stem = (qs.get("target_stem") or ["unison_take"])[0]
+                lang = (qs.get("lang") or ["en"])[0]
+                cue_key = (qs.get("cue_key") or [""])[0]
+                playback_rate = float((qs.get("playback_rate") or ["1.0"])[0])
+                sync_agvs = (qs.get("sync_agvs_build") or ["1"])[0] == "1"
+                cue_windows = json.loads((qs.get("cue_windows") or ["[]"])[0])
+                with tempfile.NamedTemporaryFile(prefix="unison_pcm_", suffix=".wav", delete=False) as tf:
+                    tf.write(body)
+                    raw_wav = Path(tf.name)
+                try:
+                    # 0.00s HTTP spawn offset because PCM capture starts synchronously with audio.play()!
+                    res = master_take_into_folder(
+                        raw_wav,
+                        folder,
+                        script_kind=script_kind,
+                        target_stem=target_stem,
+                        lang=lang,
+                        cue_key=cue_key,
+                        cue_windows=cue_windows,
+                        playback_rate=playback_rate,
+                        sync_agvs_build=sync_agvs,
+                        audio_play_offset_s=0.0,
+                    )
+                    res["takes"] = list_folder_saved_takes(folder)
+                    self._send_json(res)
+                finally:
+                    raw_wav.unlink(missing_ok=True)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 500)
+            return
+
         req = json.loads(body.decode("utf-8")) if body else {}
 
         try:

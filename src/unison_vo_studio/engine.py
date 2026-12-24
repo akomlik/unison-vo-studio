@@ -1056,6 +1056,7 @@ def master_take_into_folder(
     playback_rate: float = 1.0,
     trim_countdown_s: float = 2.65,
     sync_agvs_build: bool = True,
+    audio_play_offset_s: float = 0.0,
 ) -> dict[str, Any]:
     """
     Masters raw 48 kHz recording to -16.0 LUFS directly inside `<folder>/human_vo/` or `<folder>/recordings/`,
@@ -1118,7 +1119,6 @@ def master_take_into_folder(
             f"stop_periods=1:stop_silence=0.14:stop_threshold=-46dB,"
             f"{HUMAN_VO_CLEAN_EQ_CHAIN}"
         )
-        audio_play_offset_s = 0.18
         for cw in cue_windows:
             ck = str(cw.get("cue_key") or "").strip()
             if not ck:
