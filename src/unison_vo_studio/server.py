@@ -337,9 +337,13 @@ STUDIO_UI_HTML = r"""<!DOCTYPE html>
     let monAnalyser = null;
     let monVuTimer = null;
 
+    let userForcedSpeakerMonitor = false;
+
     function isHeadphoneOutputSelected() {
+      if (userForcedSpeakerMonitor) return true;
       const outTxt = (outSelect.options[outSelect.selectedIndex]?.textContent || '').toLowerCase();
-      return !outTxt.includes('macbook') || outTxt.includes('airpods') || outTxt.includes('headphone');
+      if (/speaker|samsung|roku|tv|hdmi|display/i.test(outTxt)) return false;
+      return /airpods|headphone|earbud|beats|bose|sony|sennheiser|bluetooth/i.test(outTxt);
     }
 
     function updateMonitorGain() {
