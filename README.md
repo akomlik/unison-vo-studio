@@ -18,6 +18,8 @@ Point it at **any project or script folder** on disk:
 ## Quick Start
 
 ```bash
-pip install -e /Users/akomlik/src/unison-vo-studio
+pip install "unison-vo-studio @ git+https://github.com/akomlik/unison-vo-studio.git"
+# or editable local checkout:
+pip install -e ~/src/unison-vo-studio
 unison-vo --folder /path/to/any/script_or_movie_folder
 ```
